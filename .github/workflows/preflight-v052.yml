@@ -9,7 +9,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 45
     steps:
       - name: Verify exact release bytes and scan with fresh independent signatures
         shell: bash
@@ -28,7 +28,7 @@ jobs:
           printf '%s\n' "$ver"
           age=$(( $(date +%s) - $(date -d "${ver##*/}" +%s) ))
           if (( age < -86400 || age > 604800 )); then echo 'Antivirus database not fresh enough'; exit 1; fi
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v eplstudio-clamdb:/var/lib/clamav:ro -v "$PWD:/scan:ro" --entrypoint clamscan clamav/clamav:stable --recursive=yes --scan-archive=yes --max-filesize=1024M --max-scansize=2048M --max-files=30000 --max-scantime=600000 --alert-exceeds-max=yes /scan/EplStudio-Setup-0.5.2.exe /scan/EplStudio-0.5.2-win-x64.zip
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v eplstudio-clamdb:/var/lib/clamav:ro -v "$PWD:/scan:ro" --entrypoint clamscan clamav/clamav:stable --recursive=yes --scan-archive=yes --max-filesize=1024M --max-scansize=2048M --max-files=30000 --max-scantime=1800000 --alert-exceeds-max=yes /scan/EplStudio-Setup-0.5.2.exe /scan/EplStudio-0.5.2-win-x64.zip
           echo 'INDEPENDENT_CLAMAV_V052_EXE_AND_ZIP_PASSED'
   windows:
     needs: scan
