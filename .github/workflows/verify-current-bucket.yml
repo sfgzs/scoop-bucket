@@ -1,0 +1,65 @@
+name: EplStudio public Scoop bucket smoke test
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/verify-current-bucket.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Add public bucket, install, start and uninstall verified version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          # Test the exact official packages independently scanned by ClamAV:
+          # https://github.com/sfgzs/EplStudio/actions/runs/51863534064
+          $url = 'https://github.com/sfgzs/scoop-bucket'
+          $raw = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/sfgzs/scoop-bucket/main/bucket/eplstudio.json'
+          if ($raw.version -ne '0.5.0' -or $raw.architecture.'64bit'.hash -ne 'c42524a13a354c5fdb8a33b64f9b663da33d29c08ca7040c24d5db450bd469a8' -or $raw.architecture.'64bit'.url -ne 'https://github.com/sfgzs/EplStudio/releases/download/v0.5.0/EplStudio-0.5.0-win-x64.zip') {
+              throw 'The current preflight approves only the independently scanned release; review changed packages before execution.'
+          }
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+              $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
+              & $installer -RunAsAdmin
+              $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:Path
+          }
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { throw 'Scoop unavailable' }
+          scoop --version
+          scoop bucket add eplstudio $url
+          if ($LASTEXITCODE -ne 0) { throw 'Adding public bucket failed' }
+          scoop bucket list
+          $p=$null; $installed=$false; $dir=$null
+          try {
+              scoop install eplstudio/eplstudio
+              if ($LASTEXITCODE -ne 0) { throw 'Bucket installation failed' }
+              $installed=$true
+              $dir=(scoop prefix eplstudio | Select-Object -Last 1).Trim()
+              foreach($f in @('EplStudio.App.exe','EplStudio.App.dll','LICENSE.txt','THIRD-PARTY-NOTICES.txt')) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { throw "Missing installed file: $f" }
+              }
+              $exe=Join-Path $dir 'EplStudio.App.exe'
+              $p=Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
+              for ($i=0; $i -lt 20; $i++) {
+                  Start-Sleep -Seconds 2
+                  $p.Refresh()
+                  if ($p.HasExited) { throw "Application exited prematurely: $($p.ExitCode)" }
+                  if ($p.MainWindowHandle -ne 0) { break }
+              }
+              if ($p.MainWindowHandle -eq 0) { throw 'Main window not observed' }
+              Write-Host "PUBLIC_SCOOP_BUCKET_INSTALL_AND_START_PASSED_WINDOW_HANDLE=$($p.MainWindowHandle)"
+          } finally {
+              if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+              if ($installed) {
+                  scoop uninstall eplstudio
+                  if ($LASTEXITCODE -ne 0) { throw 'Scoop uninstall failed' }
+                  if (Test-Path -LiteralPath (Join-Path $dir 'EplStudio.App.exe')) { throw 'Uninstall left executable' }
+                  Write-Host 'PUBLIC_SCOOP_BUCKET_UNINSTALL_PASSED'
+              }
+          }
