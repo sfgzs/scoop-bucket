@@ -9,7 +9,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - name: Verify exact release bytes and scan with fresh independent signatures
         shell: bash
@@ -28,7 +28,48 @@ jobs:
           printf '%s\n' "$ver"
           age=$(( $(date +%s) - $(date -d "${ver##*/}" +%s) ))
           if (( age < -86400 || age > 604800 )); then echo 'Antivirus database not fresh enough'; exit 1; fi
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v eplstudio-clamdb:/var/lib/clamav:ro -v "$PWD:/scan:ro" --entrypoint clamscan clamav/clamav:stable --recursive=yes --scan-archive=yes --max-filesize=1024M --max-scansize=2048M --max-files=30000 --max-scantime=1800000 --alert-exceeds-max=yes /scan/EplStudio-Setup-0.5.2.exe /scan/EplStudio-0.5.2-win-x64.zip
+          # The original ZIP exceeds ClamAV's per-container unpacked data limit.
+          # Validate the exact archive and CRCs, extract every member without running any code,
+          # and scan each decompressed payload individually with nested-archive scanning enabled.
+          python3 - <<'PY'
+          import pathlib, zipfile, stat, re, shutil, hashlib
+          src=pathlib.Path('EplStudio-0.5.2-win-x64.zip')
+          root=pathlib.Path('payload')
+          root.mkdir()
+          reserved=re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)',re.I)
+          seen={}; files=[]; total=0
+          with zipfile.ZipFile(src) as z:
+              for i in z.infolist():
+                  n=i.filename.replace('\\','/')
+                  directory=n.endswith('/')
+                  parts=n.rstrip('/').split('/')
+                  if any(not p or p in ('.','..') or p.endswith((' ','.')) or reserved.match(p) or re.search(r'[<>:"|?*\x00-\x1f]',p) for p in parts):
+                      raise ValueError('Unsafe ZIP path '+i.filename)
+                  if stat.S_ISLNK(i.external_attr>>16) or i.flag_bits & 1:
+                      raise ValueError('Symlink or encrypted ZIP member '+i.filename)
+                  key=n.rstrip('/').casefold()
+                  if key in seen: raise ValueError('Duplicate path '+n)
+                  seen[key]=directory
+                  if not directory: files.append((i,parts));total+=i.file_size
+              for k in seen:
+                  for p in pathlib.PurePosixPath(k).parents:
+                      if str(p) in seen and not seen[str(p)]:raise ValueError('File-directory overlap '+k)
+              if len(files)!=1881 or total!=1356983311:raise ValueError(f'Unexpected file inventory: {len(files)} {total}')
+              for i,parts in files:
+                  dest=root.joinpath(*parts);dest.parent.mkdir(exist_ok=True,parents=True)
+                  with z.open(i) as source,dest.open('wb') as output:shutil.copyfileobj(source,output)
+                  if dest.stat().st_size!=i.file_size:raise ValueError('Size mismatch '+i.filename)
+          expected=['EplStudio.App.exe','EplStudio.App.dll','LICENSE.txt','THIRD-PARTY-NOTICES.txt']
+          assert all((root/f).is_file() for f in expected)
+          assert len(list(p for p in root.rglob('*') if p.is_file()))==1881
+          print('VERIFIED_ZIP_CRC_AND_NORMALIZED_PAYLOAD_FILES=1881')
+          PY
+          # Scan ZIP container bytes as well as every validated extracted member; nested parsing
+          # remains on for all payloads and EXE, with limit alerts still fatal. No skipped members.
+          args=(--rm --network none --cap-drop ALL --security-opt no-new-privileges -v eplstudio-clamdb:/var/lib/clamav:ro -v "$PWD:/scan:ro" --entrypoint clamscan clamav/clamav:stable --max-filesize=1024M --max-scansize=2048M --max-files=30000 --max-scantime=1800000 --alert-exceeds-max=yes)
+          docker run "${args[@]}" --scan-archive=no /scan/EplStudio-0.5.2-win-x64.zip
+          docker run "${args[@]}" --recursive=yes --scan-archive=yes /scan/EplStudio-Setup-0.5.2.exe /scan/payload
+          echo 'ALL_VERIFIED_ZIP_MEMBERS_AND_OFFICIAL_EXE_INDEPENDENTLY_SCANNED'
           echo 'INDEPENDENT_CLAMAV_V052_EXE_AND_ZIP_PASSED'
   windows:
     needs: scan
