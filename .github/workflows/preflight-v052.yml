@@ -1,0 +1,135 @@
+name: EplStudio v0.5.2 gated Scoop verification
+on:
+  push:
+    branches: [preflight-v052]
+    paths:
+      - '.github/workflows/preflight-v052.yml'
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Verify exact release bytes and scan with fresh independent signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eplscan"
+          cd "$RUNNER_TEMP/eplscan"
+          curl -fL --retry 2 -o EplStudio-Setup-0.5.2.exe https://github.com/sfgzs/EplStudio/releases/download/v0.5.2/EplStudio-Setup-0.5.2.exe
+          curl -fL --retry 2 -o EplStudio-0.5.2-win-x64.zip https://github.com/sfgzs/EplStudio/releases/download/v0.5.2/EplStudio-0.5.2-win-x64.zip
+          printf '%s\n' '63f5e95dee15b8555fec8e49512ecb2b7a209f944743c3e30996205cb6116ab1  EplStudio-Setup-0.5.2.exe' '91d42c2d56ecaf812c72b7907b870aa493140b8c28f4d3704b804b1224774452  EplStudio-0.5.2-win-x64.zip' | sha256sum -c -
+          docker pull clamav/clamav:stable
+          docker image inspect clamav/clamav:stable --format '{{json .RepoDigests}}'
+          docker volume create eplstudio-clamdb
+          docker run --rm -v eplstudio-clamdb:/var/lib/clamav --entrypoint freshclam clamav/clamav:stable || echo 'Update attempt incomplete; check bundled DB freshness.'
+          ver=$(docker run --rm --network none -v eplstudio-clamdb:/var/lib/clamav:ro --entrypoint clamscan clamav/clamav:stable --version)
+          printf '%s\n' "$ver"
+          age=$(( $(date +%s) - $(date -d "${ver##*/}" +%s) ))
+          if (( age < -86400 || age > 604800 )); then echo 'Antivirus database not fresh enough'; exit 1; fi
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v eplstudio-clamdb:/var/lib/clamav:ro -v "$PWD:/scan:ro" --entrypoint clamscan clamav/clamav:stable --recursive=yes --scan-archive=yes --max-filesize=1024M --max-scansize=2048M --max-files=30000 --max-scantime=600000 --alert-exceeds-max=yes /scan/EplStudio-Setup-0.5.2.exe /scan/EplStudio-0.5.2-win-x64.zip
+          echo 'INDEPENDENT_CLAMAV_V052_EXE_AND_ZIP_PASSED'
+  windows:
+    needs: scan
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Run real Scoop upgrade and fresh install in isolated Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          function Check-Exit($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed ($LASTEXITCODE)" } }
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+              $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
+              Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
+              & $installer -RunAsAdmin
+              $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:Path
+          }
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { throw 'Scoop unavailable' }
+          scoop --version
+          $old = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/sfgzs/scoop-bucket/main/bucket/eplstudio.json'
+          if ($old.version -ne '0.5.0' -or $old.architecture.'64bit'.hash -ne 'c42524a13a354c5fdb8a33b64f9b663da33d29c08ca7040c24d5db450bd469a8' -or $old.architecture.'64bit'.url -ne 'https://github.com/sfgzs/EplStudio/releases/download/v0.5.0/EplStudio-0.5.0-win-x64.zip') { throw 'Main bucket changed since test was prepared' }
+          scoop bucket add eplstudio https://github.com/sfgzs/scoop-bucket
+          Check-Exit 'Add bucket'
+          scoop install eplstudio/eplstudio
+          Check-Exit 'Install scanned v0.5.0'
+          function Verify-App([string]$version) {
+              $dir=(scoop prefix eplstudio | Select-Object -Last 1).Trim()
+              $installed = Get-Content -LiteralPath (Join-Path $dir 'manifest.json') -Raw | ConvertFrom-Json
+              if($installed.version -ne $version){throw "Wrong installed version: $($installed.version)"}
+              foreach($f in @('EplStudio.App.exe','EplStudio.App.dll','LICENSE.txt','THIRD-PARTY-NOTICES.txt')) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { throw "Missing $f" }
+              }
+              $p=$null
+              try {
+                  $p=Start-Process -FilePath (Join-Path $dir 'EplStudio.App.exe') -WorkingDirectory $dir -PassThru
+                  for($i=0;$i -lt 30;$i++){Start-Sleep -Seconds 2;$p.Refresh();if($p.HasExited){throw "Premature exit $($p.ExitCode)"};if($p.MainWindowHandle -ne 0){break}}
+                  if($p.MainWindowHandle -eq 0){throw 'Main window not observed'}
+                  Write-Host "APP_WINDOW_VERIFIED_VERSION=$version"
+              } finally {if($p -and -not $p.HasExited){Stop-Process -Id $p.Id -Force; $p.WaitForExit()}}
+              return $dir
+          }
+          $dir=Verify-App '0.5.0'
+          $root=Split-Path (Split-Path (Split-Path $dir))
+          $manifest=Join-Path $root 'buckets\eplstudio\bucket\eplstudio.json'
+          if (-not (Test-Path -LiteralPath $manifest)) { throw "Missing isolated bucket manifest: $manifest" }
+          $candidate=@'
+          {
+              "version": "0.5.2",
+              "description": "Visual IDE for Windows desktop development and industrial automation with Chinese EPL scripting, C# and C++.",
+              "homepage": "https://ssbi.cn/en.html",
+              "license": {
+                  "identifier": "Freeware",
+                  "url": "https://github.com/sfgzs/EplStudio#七许可与第三方组件"
+              },
+              "architecture": {
+                  "64bit": {
+                      "url": "https://github.com/sfgzs/EplStudio/releases/download/v0.5.2/EplStudio-0.5.2-win-x64.zip",
+                      "hash": "91d42c2d56ecaf812c72b7907b870aa493140b8c28f4d3704b804b1224774452"
+                  }
+              },
+              "shortcuts": [
+                  [
+                      "EplStudio.App.exe",
+                      "EplStudio"
+                  ]
+              ],
+              "notes": [
+                  "The official portable package includes its proprietary license and third-party notices. Save projects outside the Scoop install directory; the existing release is unsigned.",
+                  "Use Scoop for package updates of this installation."
+              ],
+              "checkver": {
+                  "github": "https://github.com/sfgzs/EplStudio"
+              },
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/sfgzs/EplStudio/releases/download/v$version/EplStudio-$version-win-x64.zip"
+                      }
+                  }
+              }
+          }
+          '@
+          $candidate | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
+          $sample=Join-Path $env:RUNNER_TEMP 'sample-project-eplstudio.txt'
+          'test-project-preserve-me' | Set-Content -LiteralPath $sample -Encoding utf8NoBOM
+          $before=(Get-FileHash -LiteralPath $sample).Hash
+          scoop update eplstudio
+          Check-Exit 'Upgrade v0.5.0 to v0.5.2'
+          $dir=Verify-App '0.5.2'
+          if((Get-FileHash -LiteralPath $sample).Hash -ne $before){throw 'External sample file changed during upgrade'}
+          Write-Host 'SCOOP_UPGRADE_V050_TO_V052_PASSED'
+          scoop uninstall eplstudio
+          Check-Exit 'Uninstall upgraded version'
+          if(Test-Path -LiteralPath (Join-Path $dir 'EplStudio.App.exe')){throw 'Uninstall left executable'}
+          scoop install eplstudio/eplstudio
+          Check-Exit 'Fresh install v0.5.2'
+          $dir=Verify-App '0.5.2'
+          Write-Host 'SCOOP_CLEAN_INSTALL_V052_PASSED'
+          scoop uninstall eplstudio
+          Check-Exit 'Uninstall fresh version'
+          if(Test-Path -LiteralPath (Join-Path $dir 'EplStudio.App.exe')){throw 'Uninstall left executable'}
+          if((Get-FileHash -LiteralPath $sample).Hash -ne $before){throw 'External sample file changed'}
+          Write-Host 'SCOOP_UNINSTALL_V052_PASSED'
